@@ -1,3 +1,4 @@
+cat adsl_status_recon.py
 import os
 import sys
 
@@ -10,30 +11,46 @@ from config.duckdb_connection import duckdb_connection
 from utils.logger import get_logger
 from utils.export_to_oracle import prepare_ctl
 from utils.export_to_oracle import run_sqlldr
+
 import importlib.util
 
-# count flow, called after this flow exports its file
-# (same folder as this script; change the path if it lives elsewhere)
-COUNT_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adsl_expiry_date_mismatch_count.py")
+EXPORTS = "/project/PLATFORM_INTEGRITY/exports"
+
+# full paths of the flow scripts this job calls
+ADSL_MSISDN_SCRIPT = "/project/PLATFORM_INTEGRITY/mismatches_flows/adsl_msisdn.py"
+STATUS_MIS_PCT_SCRIPT = "/project/PLATFORM_INTEGRITY/mismatches_flows/adsl_status_mismatch_percentage.py"
 
 
-def _load_count_flow():
-    if not os.path.exists(COUNT_SCRIPT):
-        raise FileNotFoundError(f"Count flow not found: {COUNT_SCRIPT}")
-    spec = importlib.util.spec_from_file_location("adsl_expiry_date_mismatch_count", COUNT_SCRIPT)
+def _load_adsl_msisdn():
+    if not os.path.exists(ADSL_MSISDN_SCRIPT):
+        raise FileNotFoundError(f"MSISDN flow not found: {ADSL_MSISDN_SCRIPT}")
+    spec = importlib.util.spec_from_file_location("adsl_msisdn", ADSL_MSISDN_SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-_count_flow = _load_count_flow()
-export_expiry_date_mismatch_count = _count_flow.export_expiry_date_mismatch_count
+_adsl_msisdn = _load_adsl_msisdn()
+export_pfm_adsl_msisdn = _adsl_msisdn.export_pfm_adsl_msisdn
 
 
-def export_expiry_date_mismatch(run_date: str, con=None):
+def _load_status_mis_pct():
+    if not os.path.exists(STATUS_MIS_PCT_SCRIPT):
+        raise FileNotFoundError(f"Percentage flow not found: {STATUS_MIS_PCT_SCRIPT}")
+    spec = importlib.util.spec_from_file_location("adsl_status_mismatch_percentage", STATUS_MIS_PCT_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_status_mis_pct = _load_status_mis_pct()
+export_adsl_status_mismatch_percentage = _status_mis_pct.export_adsl_status_mismatch_percentage
+
+
+def export_adsl_status_recon(run_date: str, con=None):
 
     logger = get_logger(
-        flow="expiry_date_mismatch",
+        flow="adsl_status_recon",
         log_dir=None,
         run_date=run_date
     )
@@ -43,285 +60,240 @@ def export_expiry_date_mismatch(run_date: str, con=None):
             con = duckdb_connection()
 
         logger.info("###########################################################")
-        logger.info(f"###### expiry_date_mismatch for run_date= {run_date} ######")
+        logger.info(f"###### adsl_status_recon for run_date= {run_date} ######")
         logger.info("###########################################################")
 
         start_time = datetime.now()
 
-        pcrf_dump = f"/project/PLATFORM_INTEGRITY/exports/pcrf_filtered_{run_date}*"
-        bscs_dump = f"/project/PLATFORM_INTEGRITY/exports/bscs_profiles_adsl_{run_date}*"
+        # 0. Run adsl_msisdn.py first (writes exports/pfm_adsl_msisdn_{run_date}.csv)
+        logger.info("Running adsl_msisdn flow first ..")
+        export_pfm_adsl_msisdn(run_date, con=con)
 
+        adsl_dump = f"{EXPORTS}/pfm_adsl_msisdn_{run_date}*"
+        bscs_dump = f"{EXPORTS}/bscs_profiles_adsl_{run_date}*"
+        charging_dump = f"{EXPORTS}/charging_adsl_{run_date}*"
+        pcrf_dump = f"{EXPORTS}/pcrf_filtered_{run_date}*"
+        radius_dump = f"{EXPORTS}/radius_{run_date}*"
+
+        # ---------------------------------------------------------------
+        # 1. Sources
+        # ---------------------------------------------------------------
         con.execute(f"""
-            CREATE OR REPLACE TABLE pcrf_src AS
-            SELECT RUN_DATE, MSISDN, SERVICE_NAME, VALID_DATE, EXPIRY_DATE, CUSTOMER_STATUS
-            FROM read_csv_auto('{pcrf_dump}', all_varchar=true, ignore_errors=True)
+            CREATE OR REPLACE TABLE adsl_src AS
+            SELECT MSISDN
+            FROM read_csv_auto('{adsl_dump}', all_varchar=true, ignore_errors=True)
         """)
 
         con.execute(f"""
-            CREATE OR REPLACE TABLE bscs_src AS
-            SELECT RUN_DATE, MSISDN, "TYPE", PRICE_GROUP
+            CREATE OR REPLACE TABLE billing_src AS
+            SELECT RUN_DATE, MSISDN, "TYPE", STATUS,
+                   AUTO_ACTIVATION_FLAG,
+                   TM_CODE_DESC,
+                   PRICE_GROUP
             FROM read_csv_auto('{bscs_dump}', all_varchar=true, ignore_errors=True)
         """)
 
-        con.execute("""
-            CREATE OR REPLACE TABLE expiry_date_mismatch AS
-            SELECT DISTINCT
-                   TRY_CAST(pcrf.RUN_DATE AS DATE)                                     AS RUN_DATE,
-                   pcrf.MSISDN,
-                   STRING_AGG(pcrf.SERVICE_NAME, ',' ORDER BY pcrf.SERVICE_NAME)       AS SERVICE_NAME,
-                   CAST(TRY_CAST(pcrf.VALID_DATE  AS TIMESTAMP) AS DATE)               AS VALID_DATE,
-                   CAST(TRY_CAST(pcrf.EXPIRY_DATE AS TIMESTAMP) AS DATE)               AS EXPIRY_DATE
-            FROM pcrf_src pcrf
-            LEFT OUTER JOIN bscs_src billing
-                ON pcrf.MSISDN = billing.MSISDN
-            WHERE (
-                    (billing."TYPE" LIKE '%PRE%'
-                     AND pcrf.SERVICE_NAME NOT LIKE '%Th%'
-                     AND pcrf.SERVICE_NAME NOT LIKE '%OnHold%')
-                 OR (billing."TYPE" LIKE '%POST%'
-                     AND pcrf.SERVICE_NAME IN (
-                         SELECT DISTINCT PCRF_SERVICE_NAME
-                         FROM PC_DSL
-                         WHERE FREQUENCY LIKE '%OnDemand%'
-                           AND (PROD_TYPE_NAME = 'Addon' OR PROD_TYPE_NAME = 'DSL Promotion')
-                           AND PCRF_SERVICE_NAME NOT LIKE '%_R%'
-                           AND PCRF_TYPE LIKE '%POSTPAID%'
-                     ))
-                  )
-              AND (NULLIF(TRIM(pcrf.EXPIRY_DATE), '') IS NULL
-                   OR TRY_CAST(pcrf.EXPIRY_DATE AS TIMESTAMP) < CURRENT_DATE - 1)
-              AND pcrf.CUSTOMER_STATUS = '1'
-              AND pcrf.SERVICE_NAME NOT LIKE '%Th%'
-              AND pcrf.SERVICE_NAME NOT LIKE '%OnHold%'
-              AND billing.PRICE_GROUP NOT IN ('TEST PHONES',
-                                              'Pre-paid Test SIM',
-                                              'Test Individuals',
-                                              'Dummy PG')
-            GROUP BY pcrf.RUN_DATE, pcrf.MSISDN, pcrf.VALID_DATE, pcrf.EXPIRY_DATE
+        con.execute(f"""
+            CREATE OR REPLACE TABLE charging_src AS
+            SELECT RUN_DATE, MSISDN, STATUS,
+                   COALESCE(NULLIF(TRIM(PACKAGE_TYPE), ''), '_N') AS PACKAGE_TYPE   -- empty -> '_N'
+            FROM read_csv_auto('{charging_dump}', all_varchar=true, ignore_errors=True)
         """)
 
-        count = con.execute("SELECT COUNT(*) FROM expiry_date_mismatch").fetchone()[0]
-        logger.info(f"Total processed rows: {count}")
-
-        if count == 0:
-            raise ValueError(f"expiry_date_mismatch produced 0 rows for RUN_DATE= {run_date}; check source files and filters")
-
-        logger.info(f"Exporting expiry_date_mismatch_{run_date}.csv ..")
-        con.execute(f"""COPY expiry_date_mismatch TO '/project/PLATFORM_INTEGRITY/exports/expiry_date_mismatch_{run_date}.csv' (HEADER, DELIMITER ',')""")
-
-        logger.info("Inserting into EXPIRY_DATE_MISMATCH table ..")
-        ctl_file = prepare_ctl("expiry_date_mismatch", run_date)
-        run_sqlldr("expiry_date_mismatch", run_date, ctl_file=ctl_file)
-        logger.info("Insertion done")
-
-        # count flow AFTER the file is exported (it reads exports/expiry_date_mismatch_{run_date}.csv)
-        logger.info("Running expiry_date_mismatch_count flow ..")
-        export_expiry_date_mismatch_count(run_date, con=con)
-
-        end_time = datetime.now()
-        logger.info("expiry_date_mismatch job finished")
-        logger.info(f"expiry_date_mismatch total duration: {end_time - start_time}")
-    except Exception as e:
-        logger.exception(f"expiry_date_mismatch failed for run_date= {run_date} | error= {str(e)}")
-        raise
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--run_date", required=True)
-    args = parser.parse_args()
-    export_expiry_date_mismatch(run_date=args.run_date)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-import os
-import sys
-
-PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-sys.path.insert(0, PROJECT_ROOT)
-
-import argparse
-from datetime import datetime, timedelta
-from config.duckdb_connection import duckdb_connection
-from utils.logger import get_logger
-from utils.export_to_oracle import prepare_ctl
-from utils.export_to_oracle import run_sqlldr
-import importlib.util
-
-# count flow, called after this flow exports its file
-# (same folder as this script; change the path if it lives elsewhere)
-COUNT_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "quota_consum_count.py")
-
-
-def _load_count_flow():
-    if not os.path.exists(COUNT_SCRIPT):
-        raise FileNotFoundError(f"Count flow not found: {COUNT_SCRIPT}")
-    spec = importlib.util.spec_from_file_location("quota_consum_count", COUNT_SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-_count_flow = _load_count_flow()
-export_quota_consum_count = _count_flow.export_quota_consum_count
-
-
-def export_quota_consumption_cases(run_date: str, con=None):
-
-    logger = get_logger(
-        flow="quota_consumption_cases",
-        log_dir=None,
-        run_date=run_date
-    )
-
-    try:
-        if con is None:
-            con = duckdb_connection()
-
-        logger.info("###########################################################")
-        logger.info(f"###### quota_consumption_cases for run_date= {run_date} ######")
-        logger.info("###########################################################")
-
-        start_time = datetime.now()
-
-
-        pcrf_dump = f"/project/PLATFORM_INTEGRITY/exports/pcrf_filtered_{run_date}*"
-        pcrf_consumption_dump = f"/project/PLATFORM_INTEGRITY/exports/pcrf_consum_filtered_{run_date}*"
-
+        #
         con.execute(f"""
             CREATE OR REPLACE TABLE pcrf_src AS
-            SELECT RUN_DATE,MSISDN,CUSTOMER_STATUS
+            SELECT DISTINCT RUN_DATE, MSISDN, SERVICE_NAME, CUSTOMER_STATUS
             FROM read_csv_auto('{pcrf_dump}', all_varchar=true, ignore_errors=True)
         """)
 
         con.execute(f"""
-            CREATE OR REPLACE TABLE pcrf_consumption_src AS
-            SELECT RUN_DATE,MSISDN, SERVICE_NAME , EXPECTED_ORG_QUOTA,EXPECTED_TAX_QUOTA ,QUOTA_SUM
-            FROM read_csv_auto('{pcrf_consumption_dump}', all_varchar=true, ignore_errors=True)
+            CREATE OR REPLACE TABLE radius_src AS
+            SELECT RUN_DATE, MSISDN, STATUS
+            FROM read_csv_auto('{radius_dump}', all_varchar=true, ignore_errors=True)
         """)
 
-        con.execute(f"""
-            CREATE OR REPLACE TABLE quota_consumption_cases AS
-            WITH consum AS (
-                SELECT TRY_CAST(RUN_DATE AS DATE)            AS run_date,
-                       MSISDN                                AS msisdn,
-                       SERVICE_NAME                          AS service_name,
-                       COALESCE(TRY_CAST(QUOTA_SUM AS DOUBLE),0)         AS quota_sum,
-                       COALESCE(TRY_CAST(EXPECTED_ORG_QUOTA AS DOUBLE),0)    AS expected_org_quota,
-                       TRY_CAST(EXPECTED_TAX_QUOTA AS DOUBLE) AS expected_tax_quota
-                FROM pcrf_consumption_src
-                WHERE TRY_CAST(RUN_DATE AS DATE) = CAST(strptime('{run_date}', '%Y%m%d') AS DATE)
+        for t in ("adsl_src", "billing_src", "charging_src", "pcrf_src", "radius_src"):
+            n = con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            logger.info(f"{t}: {n} rows")
+
+        # ---------------------------------------------------------------
+        # 2. Status helpers (replace the repeated DECODE / CASE blocks)
+        # ---------------------------------------------------------------
+        # UPPER(DECODE(Customer_STATUS,0,'DeActive',1,'Active',2,'Suspended',3,'On-Hold',Customer_STATUS))
+        con.execute("""
+            CREATE OR REPLACE TEMP MACRO pcrf_status_decode(s) AS
+                UPPER(CASE s WHEN '0' THEN 'DeActive'
+                             WHEN '1' THEN 'Active'
+                             WHEN '2' THEN 'Suspended'
+                             WHEN '3' THEN 'On-Hold'
+                             ELSE s END)
+        """)
+
+        # UPPER(DECODE(RADIUS.STATUS,'0','DeActive','1','Active','2','Suspended',RADIUS.STATUS))
+        con.execute("""
+            CREATE OR REPLACE TEMP MACRO radius_status_decode(s) AS
+                UPPER(CASE s WHEN '0' THEN 'DeActive'
+                             WHEN '1' THEN 'Active'
+                             WHEN '2' THEN 'Suspended'
+                             ELSE s END)
+        """)
+
+        # case when upper(STATUS)='ACTIVE' and AUTO_ACTIVATION_FLAG=0 then 'NoAutoActivation' else upper(STATUS) end
+        con.execute("""
+            CREATE OR REPLACE TEMP MACRO billing_status_decode(status, flag) AS
+                CASE WHEN UPPER(status) = 'ACTIVE' AND TRY_CAST(flag AS INTEGER) = 0
+                     THEN 'NoAutoActivation'
+                     ELSE UPPER(status) END
+        """)
+
+        # ---------------------------------------------------------------
+        # 3. Recon
+        # ---------------------------------------------------------------
+        con.execute("""
+            CREATE OR REPLACE TABLE adsl_status_recon AS
+            WITH
+            -- one row per MSISDN with the status from every system
+            -- (the inner query of the Oracle INSERT, used twice there)
+            recon_base AS (
+                SELECT
+                    COALESCE(billing.RUN_DATE, charging.RUN_DATE,
+                             pcrf.RUN_DATE, radius.RUN_DATE)                     AS run_date,
+                    COALESCE(billing.MSISDN, charging.MSISDN, pcrf.MSISDN, radius.MSISDN) AS msisdn,
+                    billing."TYPE"                                               AS billing_type,
+                    billing.PRICE_GROUP                                          AS price_group,
+                    billing_status_decode(billing.STATUS, billing.AUTO_ACTIVATION_FLAG) AS billing_status,
+                    UPPER(charging.STATUS)                                       AS charging_status,
+                    CASE WHEN pcrf.SERVICE_NAME IS NULL AND pcrf.CUSTOMER_STATUS IS NOT NULL
+                         THEN 'NoPCRFService'
+                         ELSE pcrf_status_decode(pcrf.CUSTOMER_STATUS)
+                    END                                                          AS pcrf_status,
+                    radius_status_decode(radius.STATUS)                          AS radius_status,
+                    CASE WHEN billing."TYPE" = 'PRE'  THEN UPPER(charging.STATUS)
+                         WHEN billing."TYPE" = 'POST' THEN billing_status_decode(billing.STATUS, billing.AUTO_ACTIVATION_FLAG)
+                    END                                                          AS adsl_status,
+                    CASE WHEN pcrf.SERVICE_NAME IS NULL AND pcrf.CUSTOMER_STATUS IS NOT NULL
+                         THEN pcrf_status_decode(pcrf.CUSTOMER_STATUS)
+                    END                                                          AS nopcrfservice_status
+                FROM adsl_src adsl
+                LEFT JOIN billing_src  billing  ON adsl.MSISDN = billing.MSISDN
+                LEFT JOIN charging_src charging ON adsl.MSISDN = charging.MSISDN
+                LEFT JOIN pcrf_src     pcrf     ON adsl.MSISDN = pcrf.MSISDN
+                LEFT JOIN radius_src   radius   ON adsl.MSISDN = radius.MSISDN
+                WHERE (charging.PACKAGE_TYPE = 'DSL Status' OR charging.PACKAGE_TYPE IS NULL)
+                  AND (radius.STATUS IN ('1', '2', '0', '3') OR radius.STATUS IS NULL)
+                  AND (billing.TM_CODE_DESC NOT LIKE '%SDSL%' OR billing.TM_CODE_DESC IS NULL)
+                  AND (billing.MSISDN NOT LIKE '%CP%' OR billing.MSISDN IS NULL)
+            ),
+
+            -- MSISDNs whose status combination is a known, accepted case -> removed
+            -- (the "WHERE msisdn NOT IN (...)" part; no PRICE_GROUP filter)
+            excluded_msisdn AS (
+                SELECT msisdn
+                FROM recon_base
+                WHERE (billing_type IS NULL  AND billing_status IS NULL        AND charging_status IS NULL        AND pcrf_status = 'SUSPENDED' AND radius_status IS NULL)
+                   OR (billing_type = 'PRE'  AND billing_status = 'ACTIVE'     AND charging_status = 'ACTIVE'     AND pcrf_status = 'ACTIVE'    AND radius_status = 'ACTIVE')
+                   OR (billing_type = 'PRE'  AND billing_status = 'SUSPENDED'  AND charging_status = 'SUSPENDED'  AND pcrf_status = 'SUSPENDED' AND radius_status = 'ACTIVE')
+                   OR (billing_type = 'PRE'  AND billing_status = 'SUSPENDED'  AND charging_status IS NULL        AND pcrf_status IS NULL       AND radius_status = 'ACTIVE')
+                   OR (billing_type = 'PRE'  AND billing_status = 'ACTIVE'     AND charging_status IS NULL        AND pcrf_status IS NULL       AND radius_status = 'DEACTIVE')
+                   OR (billing_type = 'POST' AND billing_status = 'ACTIVE'     AND charging_status IS NULL        AND pcrf_status IS NULL       AND radius_status = 'DEACTIVE')
+                   OR (billing_type = 'POST' AND billing_status = 'ACTIVE'     AND charging_status IS NULL        AND pcrf_status = 'ACTIVE'    AND radius_status = 'ACTIVE')
+                   OR (billing_type IS NULL  AND billing_status IS NULL        AND charging_status IS NULL        AND pcrf_status IS NULL       AND radius_status = 'DEACTIVE')
+                   OR (billing_type IS NULL  AND billing_status IS NULL        AND charging_status IS NULL        AND pcrf_status IS NULL       AND radius_status IS NULL)
+            ),
+
+            -- remaining MSISDNs, without test price groups
+            included AS (
+                SELECT *
+                FROM recon_base
+                WHERE (price_group NOT IN ('TEST PHONES', 'Pre-paid Test SIM', 'Test Individuals', 'Dummy PG')
+                       OR price_group IS NULL)
+                  AND msisdn NOT IN (SELECT msisdn FROM excluded_msisdn)
+            ),
+
+            -- impact classification (on the raw statuses, before '_N' replacement)
+            classified AS (
+                SELECT *,
+                    CASE WHEN (billing_type IS NULL AND charging_status IS NULL)
+                           OR (billing_type = 'PRE' AND charging_status IS NULL)
+                         THEN '_N'
+                         ELSE adsl_status
+                    END AS adsl_status_out,
+
+                    CASE
+                        WHEN pcrf_status = 'ACTIVE' AND radius_status = 'ACTIVE'
+                             AND (   ((charging_status IN ('SUSPENDED', 'DEACTIVE') OR charging_status IS NULL) AND billing_type = 'PRE')
+                                  OR (billing_status IN ('SUSPENDED', 'DEACTIVE', 'NoAutoActivation') AND billing_type = 'POST')
+                                  OR (billing_status IS NULL AND charging_status IS NULL AND billing_type IS NULL))
+                            THEN 'Revenue Loss'
+                        WHEN radius_status = 'ACTIVE' AND adsl_status = 'DEACTIVE'
+                             AND (pcrf_status = 'ACTIVE' OR pcrf_status IS NULL)
+                            THEN 'Revenue Loss'
+                        WHEN radius_status = 'ACTIVE' AND (adsl_status = 'SUSPENDED' OR adsl_status IS NULL)
+                             AND pcrf_status IS NULL
+                            THEN 'No Impact'
+                        WHEN radius_status = 'ACTIVE' AND (adsl_status = 'SUSPENDED' OR adsl_status IS NULL)
+                             AND pcrf_status = 'ACTIVE'
+                            THEN 'Revenue Loss'
+                        WHEN radius_status = 'ACTIVE' AND pcrf_status = 'NoPCRFService'
+                             AND (nopcrfservice_status = 'ACTIVE' OR nopcrfservice_status = 'SUSPENDED')
+                             AND adsl_status = 'ACTIVE'
+                            THEN 'Customer Experience'
+                        WHEN radius_status = 'DEACTIVE' AND adsl_status = 'ACTIVE'
+                             AND (pcrf_status IN ('SUSPENDED', 'ON-HOLD') OR pcrf_status IS NULL)
+                            THEN 'Customer Experience'
+                        WHEN radius_status IS NULL AND adsl_status = 'ACTIVE'
+                             AND (pcrf_status = 'ON-HOLD' OR pcrf_status IS NULL)
+                            THEN 'Customer Experience'
+                        WHEN radius_status = 'ACTIVE' AND adsl_status = 'ACTIVE'
+                             AND (pcrf_status = 'SUSPENDED' OR pcrf_status IS NULL)
+                            THEN 'Customer Experience'
+                        WHEN radius_status = 'ACTIVE' AND adsl_status = 'ACTIVE'
+                             AND (pcrf_status IN ('SUSPENDED', 'ON-HOLD') OR pcrf_status IS NULL)
+                            THEN 'Customer Experience'
+                        ELSE 'No Impact'
+                    END AS impact_case
+                FROM included
             )
-            SELECT *
-            FROM (
-                SELECT DISTINCT
-                       consum.run_date,
-                       consum.msisdn,
-                       consum.service_name,
-                       ROUND(consum.quota_sum / 1024 / 1024, 1) AS quota_sum_gb,
-                       consum.expected_org_quota,
-                       consum.expected_tax_quota,
 
-                       CASE
-                            WHEN ROUND(consum.quota_sum / 1024 / 1024, 1) = consum.expected_org_quota
-                            THEN 0
-
-                            WHEN ROUND(consum.quota_sum / 1024 / 1024, 1) =
-                                 (consum.expected_org_quota + consum.expected_tax_quota)
-                                 AND catalogue.pcrf_type LIKE '%PREPAID%'
-                                 AND catalogue.prod_type_name = 'Main Bundle'
-                            THEN 0
-
-                            WHEN ROUND(consum.quota_sum / 1024 / 1024, 1) <>
-                                 (consum.expected_org_quota + consum.expected_tax_quota)
-                                 AND catalogue.pcrf_type LIKE '%PREPAID%'
-                                 AND catalogue.prod_type_name = 'Main Bundle'
-                            THEN ROUND(consum.quota_sum / 1024 / 1024, 1)
-                                 - (consum.expected_org_quota + consum.expected_tax_quota)
-
-                            ELSE ROUND(consum.quota_sum / 1024 / 1024, 1)
-                                 - consum.expected_org_quota
-                       END AS variance,
-
-                       CASE
-                            WHEN catalogue.pcrf_type IS NULL THEN 'NA'
-                            ELSE catalogue.pcrf_type
-                       END AS pcrf_type,
-
-                       CASE
-                            WHEN consum.expected_org_quota = 0
-                             AND consum.expected_tax_quota = 0
-                            THEN 'EXCLUDED'
-                            ELSE 'INCLUDED'
-                       END AS lookup_inclusion
-
-                FROM consum
-
-                LEFT OUTER JOIN
-                (
-                    SELECT pcrf_service_name,
-                           pcrf_type,
-                           prod_type_name
-                    FROM PC_DSL
-                ) catalogue
-                    ON consum.service_name = catalogue.pcrf_service_name
-
-                WHERE consum.msisdn IN
-                (
-                    SELECT MSISDN
-                    FROM pcrf_src
-                    WHERE CUSTOMER_STATUS = '1'
-                )
-            ) t
-            WHERE variance <> 0
-              AND service_name NOT LIKE '%Thrott%'
-              AND service_name NOT LIKE '%Double%'
-              AND service_name NOT LIKE '%Gift%'
-              AND service_name NOT LIKE '%Promo%'
-              AND quota_sum_gb NOT IN (expected_org_quota * 2,
-                                       expected_org_quota * 3,
-                                       expected_org_quota * 4,
-                                       expected_org_quota * 5)
+            SELECT DISTINCT
+                run_date                         AS RUN_DATE,
+                msisdn                           AS MSISDN,
+                COALESCE(billing_type,    '_N')  AS BILLING_TYPE,
+                COALESCE(billing_status,  '_N')  AS BILLING_STATUS,
+                COALESCE(charging_status, '_N')  AS CHARGING_STATUS,
+                COALESCE(pcrf_status,     '_N')  AS PCRF_STATUS,
+                COALESCE(radius_status,   '_N')  AS RADIUS_STATUS,
+                adsl_status_out                  AS ADSL_STATUS,
+                nopcrfservice_status             AS NOPCRFSERVICE_STATUS,
+                impact_case                      AS IMPACT_CASE
+            FROM classified
         """)
 
-        count = con.execute("SELECT COUNT(*) FROM quota_consumption_cases").fetchone()[0]
+        count = con.execute("SELECT COUNT(*) FROM adsl_status_recon").fetchone()[0]
         logger.info(f"Total processed rows: {count}")
 
         if count == 0:
-            raise ValueError(f"quota_consumption_cases produced 0 rows for RUN_DATE= {run_date}; check source files and filters")
+            raise ValueError(f"adsl_status_recon produced 0 rows for RUN_DATE= {run_date}; check source files and filters")
 
-        logger.info(f"Exporting quota_consumption_cases_{run_date}.csv ..")
-        con.execute(f"""COPY quota_consumption_cases TO '/project/PLATFORM_INTEGRITY/exports/quota_consumption_cases_{run_date}.csv' (HEADER, DELIMITER ',')""")
+        logger.info(f"Exporting adsl_status_recon_{run_date}.csv ..")
+        con.execute(f"""COPY adsl_status_recon TO '{EXPORTS}/adsl_status_recon_{run_date}.csv' (HEADER, DELIMITER ',')""")
 
-        logger.info("Inserting into QUOTA_CONSUM_CASES table ..")
-        ctl_file = prepare_ctl("quota_consumption_cases", run_date)
-        run_sqlldr("quota_consumption_cases", run_date, ctl_file=ctl_file)
+        logger.info("Inserting into ADSL_STATUS_RECON table ..")
+        ctl_file = prepare_ctl("adsl_status_recon", run_date)
+        run_sqlldr("adsl_status_recon", run_date, ctl_file=ctl_file)
         logger.info("Insertion done")
 
-        # count flow AFTER the file is exported (it reads exports/quota_consumption_cases_{run_date}.csv)
-        logger.info("Running quota_consum_count flow ..")
-        export_quota_consum_count(run_date, con=con)
+        # 4. Trigger the percentage flow AFTER the recon file is exported
+        #    (it reads exports/adsl_status_recon_{run_date}.csv)
+        logger.info("Running adsl_status_mismatch_percentage flow ..")
+        export_adsl_status_mismatch_percentage(run_date, con=con)
 
         end_time = datetime.now()
-        logger.info("quota_consumption_cases job finished")
-        logger.info(f"quota_consumption_cases total duration: {end_time - start_time}")
+        logger.info("adsl_status_recon job finished")
+        logger.info(f"adsl_status_recon total duration: {end_time - start_time}")
     except Exception as e:
-        logger.exception(f"quota_consumption_cases failed for run_date= {run_date} | error= {str(e)}")
+        logger.exception(f"adsl_status_recon failed for run_date= {run_date} | error= {str(e)}")
         raise
 
 
@@ -329,12 +301,114 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--run_date", required=True)
     args = parser.parse_args()
-    export_quota_consumption_cases(run_date=args.run_date)
 
 
 
 
+if i want to add this script to the global scripts belwo what should i add 
+
+import os
+import sys
+import argparse
+import traceback
+import time
+from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+PROJECT_ROOT = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..")
+)
+sys.path.insert(0, PROJECT_ROOT)
+
+#FLOWS
+from flows.adsl_pcrf import load_pcrf
+from flows.adsl_charging import load_charging_adsl
+from flows.adsl_bscs_profiles import load_bscs_profiles_adsl
+from flows.adsl_solarwinds import load_solarwinds
+from flows.adsl_solarwinds_new import load_solarwinds_new
+from flows.adsl_procera import load_procera
+from flows.adsl_pcrf_edrs import load_pcrf_edrs
+from flows.adsl_radius import load_radius
+from flows.quota_lkp import export_quota_lkp
+
+#MISMATCHES
+from mismatches_flows.adsl_procera_vs_pcrf import export_procera_vs_pcrf_consum
+from mismatches_flows.adsl_procera_speed_validation import export_procera_speed_validation
+from mismatches_flows.adsl_postpaid_tariff_mismatch import export_postpaid_tariff_mismatch
+from mismatches_flows.adsl_prepaid_tariff_mismatch import export_prepaid_tariff_mismatch
+from mismatches_flows.adsl_procera_vs_edrs import export_procera_vs_edrs
+from mismatches_flows.adsl_procera_vs_solarwinds import export_procera_vs_solarwinds
+from mismatches_flows.adsl_usage_totals import export_all_usage_totals
+from mismatches_flows.adsl_status_recon import export_adsl_status_recon
+from mismatches_flows.adsl_expiry_date_mismatch import export_expiry_date_mismatch
+from mismatches_flows.adsl_quota_consumption_cases import export_quota_consumption_cases
 
 
 
 
+#UTILS
+from utils.files_checker import files_check
+from utils.functions import archive_processed_dumps
+from utils.send_mail import send_mail
+from utils.files_transfer import files_transfer
+from utils.refresh_lookups import refresh_lookups
+
+
+def run_mismatches(run_date):
+
+    export_postpaid_tariff_mismatch(run_date=run_date)
+    export_prepaid_tariff_mismatch(run_date=run_date)
+    #these are day -1 in raid tables:
+    export_procera_speed_validation(run_date=run_date)
+    export_procera_vs_pcrf_consum(run_date=run_date)
+    export_procera_vs_edrs(run_date=run_date)
+    export_procera_vs_solarwinds(run_date=run_date)
+    export_all_usage_totals(run_date=run_date)
+    
+
+    # send_mail(
+    #     subject=f"ADSL {run_date} Mismatches Ready",
+    #     content=f"ADSL Mismatches for {run_date} are available now."
+    # )
+
+
+
+def main(run_date):
+    try:
+        start_time = time.time()
+        refresh_lookups()
+        with ThreadPoolExecutor(max_workers=7) as executor:
+            futures = []
+            futures.append(executor.submit(load_pcrf, run_date=run_date))
+            futures.append(executor.submit(load_pcrf_consum, run_date=run_date))
+            futures.append(executor.submit(load_charging_adsl, run_date=run_date))
+            futures.append(executor.submit(load_bscs_profiles_adsl, run_date=run_date))
+            futures.append(executor.submit(load_solarwinds, run_date=run_date))
+            #futures.append(executor.submit(load_solarwinds_new, run_date=run_date))
+            futures.append(executor.submit(load_procera, run_date=run_date))
+            futures.append(executor.submit(load_pcrf_edrs, run_date=run_date))
+
+            for future in as_completed(futures):
+                future.result()
+                
+        archive_processed_dumps()
+        run_mismatches(run_date)
+        elapsed_seconds = int(time.time() - start_time)
+        hours, remainder = divmod(elapsed_seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        duration = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+        print(f"Execution completed in {duration}")
+
+    except Exception as e:
+        raise
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--run_date", required=True)
+    args = parser.parse_args()
+    main(args.run_date)
+
+
+
+    and can u explain it to me 
