@@ -1,305 +1,335 @@
-WITH params AS (
-    SELECT /*+ PARALLEL(f 32) */ TRUNC(MAX(f.RUN_DATE)) AS ref_date
-    FROM   RP7VFEPIDAT.PFM_PCRF_CONSUM_FILTERED f
-),
+import os
+import sys
 
-cycles AS (
-    -- bc = bill cycle, e = END day of cycle (31 = last day of month -> LAST_DAY handles 28/29/30/31)
-    SELECT '01' AS bc, 31 AS e FROM dual UNION ALL
-    SELECT '02',       15      FROM dual UNION ALL   -- 16 -> 15
-    SELECT '04',        3      FROM dual UNION ALL   -- 4  -> 3
-    SELECT '07',        6      FROM dual UNION ALL   -- 7  -> 6
-    SELECT '09',       20      FROM dual UNION ALL   -- 21 -> 20 
-    SELECT '11',       10      FROM dual UNION ALL   -- 11 -> 10
-    SELECT '25',       24      FROM dual             -- 25 -> 24
-),
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, PROJECT_ROOT)
 
--- >>>  CHOOSE THE BILL CYCLES TO RUN HERE  <<<
-cycle_sel AS (
-    SELECT bc, e
-    FROM   cycles
-    WHERE  bc IN ('01','02','04','07','09','11','25')            -- e.g. ('01') or ('01','07','25')
-),
+import argparse
+from datetime import datetime
+from config.duckdb_connection import duckdb_connection
+from utils.logger import get_logger
+from utils.export_to_oracle import prepare_ctl
+from utils.export_to_oracle import run_sqlldr
+import importlib.util
 
-cycle_cand AS (
-    SELECT c.bc, c.e, p.ref_date,
-           CASE WHEN c.e = 31
-                THEN LAST_DAY(TRUNC(p.ref_date,'MM'))
-                ELSE TRUNC(p.ref_date,'MM') + c.e - 1 END                 AS end_this_month,
-           CASE WHEN c.e = 31
-                THEN LAST_DAY(ADD_MONTHS(TRUNC(p.ref_date,'MM'),-1))
-                ELSE ADD_MONTHS(TRUNC(p.ref_date,'MM'),-1) + c.e - 1 END  AS end_prev_month
-    FROM   cycle_sel c CROSS JOIN params p
-),
+# count flow, called after this flow exports its file
+# (same folder as this script; change the path if it lives elsewhere)
+COUNT_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adsl_expiry_date_mismatch_count.py")
 
-cycle_win AS (
-    SELECT bc, cycle_start, cycle_end,
-           -- BSCS RUN_DATE is a number (YYYYMMDD), so keep the window as numbers too
-           TO_NUMBER(TO_CHAR(cycle_start,'YYYYMMDD')) AS cs_num,
-           TO_NUMBER(TO_CHAR(cycle_end,  'YYYYMMDD')) AS ce_num
-    FROM (
-        SELECT bc, cycle_end,
-               CASE WHEN e = 31 THEN TRUNC(cycle_end,'MM')
-                    ELSE ADD_MONTHS(cycle_end,-1) + 1 END AS cycle_start
-        FROM (
-            SELECT bc, e,
-                   CASE WHEN end_this_month <= ref_date
-                        THEN end_this_month ELSE end_prev_month END AS cycle_end
-            FROM cycle_cand
-        )
+
+def _load_count_flow():
+    if not os.path.exists(COUNT_SCRIPT):
+        raise FileNotFoundError(f"Count flow not found: {COUNT_SCRIPT}")
+    spec = importlib.util.spec_from_file_location("adsl_expiry_date_mismatch_count", COUNT_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_count_flow = _load_count_flow()
+export_expiry_date_mismatch_count = _count_flow.export_expiry_date_mismatch_count
+
+
+def export_expiry_date_mismatch(run_date: str, con=None):
+
+    logger = get_logger(
+        flow="expiry_date_mismatch",
+        log_dir=None,
+        run_date=run_date
     )
-),
 
-bounds AS (
-    SELECT MIN(cycle_start) AS min_start, MAX(cycle_end) AS max_end,
-           MIN(cs_num)      AS min_num,   MAX(ce_num)    AS max_num
-    FROM   cycle_win
-),
+    try:
+        if con is None:
+            con = duckdb_connection()
 
--- ---------------------------------------------------------------------
--- BILLING - LAYER 1: postpaid rows inside the bill period of their own
--- bill cycle only (BC01 rows -> BC01 window, BC02 rows -> BC02 window ...)
--- ---------------------------------------------------------------------
-bscs_post AS (
-    SELECT /*+ MATERIALIZE PARALLEL(b 32) USE_HASH(w) */
-           b.MSISDN, b.RUN_DATE, b.BILLCYCLE, b.PCRF_SERVICE_NAME_EXPECTED,
-           b.STATUS, b.PRICE_GROUP, b.TMCODE_DES,
-           w.cycle_start, w.cycle_end, w.cs_num, w.ce_num
-    FROM   RP7VFEPIDAT.PFM_BSCS_ADSL b
-    JOIN   cycle_win w
-           ON  w.bc        = b.BILLCYCLE
-           AND b.RUN_DATE >= w.cs_num
-           AND b.RUN_DATE <= w.ce_num
-    WHERE  b.RUN_DATE >= (SELECT min_num FROM bounds)
-    AND    b.RUN_DATE <= (SELECT max_num FROM bounds)
-    AND    b.TYPE = 'POST'
-    AND    b.MSISDN NOT LIKE '%CP%'                              -- exclude CP numbers
-),
+        logger.info("###########################################################")
+        logger.info(f"###### expiry_date_mismatch for run_date= {run_date} ######")
+        logger.info("###########################################################")
 
--- one row per MSISDN = its last postpaid row in the period,
--- kept only if it was ACTIVE on ANY day of the period
-billing AS (
-    SELECT MSISDN, BILLCYCLE, PCRF_SERVICE_NAME_EXPECTED,
-           cycle_start, cycle_end, cs_num, ce_num
-    FROM (
-        SELECT x.*,
-               ROW_NUMBER() OVER (PARTITION BY x.MSISDN ORDER BY x.RUN_DATE DESC) AS rn,
-               MAX(CASE WHEN x.STATUS = 'ACTIVE' THEN 1 ELSE 0 END)
-                   OVER (PARTITION BY x.MSISDN)                               AS was_active
-        FROM   bscs_post x
+        start_time = datetime.now()
+
+        pcrf_dump = f"/project/PLATFORM_INTEGRITY/exports/pcrf_filtered_{run_date}*"
+        bscs_dump = f"/project/PLATFORM_INTEGRITY/exports/bscs_profiles_adsl_{run_date}*"
+
+        con.execute(f"""
+            CREATE OR REPLACE TABLE pcrf_src AS
+            SELECT RUN_DATE, MSISDN, SERVICE_NAME, VALID_DATE, EXPIRY_DATE, CUSTOMER_STATUS
+            FROM read_csv_auto('{pcrf_dump}', all_varchar=true, ignore_errors=True)
+        """)
+
+        con.execute(f"""
+            CREATE OR REPLACE TABLE bscs_src AS
+            SELECT RUN_DATE, MSISDN, "TYPE", PRICE_GROUP
+            FROM read_csv_auto('{bscs_dump}', all_varchar=true, ignore_errors=True)
+        """)
+
+        con.execute("""
+            CREATE OR REPLACE TABLE expiry_date_mismatch AS
+            SELECT DISTINCT
+                   TRY_CAST(pcrf.RUN_DATE AS DATE)                                     AS RUN_DATE,
+                   pcrf.MSISDN,
+                   STRING_AGG(pcrf.SERVICE_NAME, ',' ORDER BY pcrf.SERVICE_NAME)       AS SERVICE_NAME,
+                   CAST(TRY_CAST(pcrf.VALID_DATE  AS TIMESTAMP) AS DATE)               AS VALID_DATE,
+                   CAST(TRY_CAST(pcrf.EXPIRY_DATE AS TIMESTAMP) AS DATE)               AS EXPIRY_DATE
+            FROM pcrf_src pcrf
+            LEFT OUTER JOIN bscs_src billing
+                ON pcrf.MSISDN = billing.MSISDN
+            WHERE (
+                    (billing."TYPE" LIKE '%PRE%'
+                     AND pcrf.SERVICE_NAME NOT LIKE '%Th%'
+                     AND pcrf.SERVICE_NAME NOT LIKE '%OnHold%')
+                 OR (billing."TYPE" LIKE '%POST%'
+                     AND pcrf.SERVICE_NAME IN (
+                         SELECT DISTINCT PCRF_SERVICE_NAME
+                         FROM PC_DSL
+                         WHERE FREQUENCY LIKE '%OnDemand%'
+                           AND (PROD_TYPE_NAME = 'Addon' OR PROD_TYPE_NAME = 'DSL Promotion')
+                           AND PCRF_SERVICE_NAME NOT LIKE '%_R%'
+                           AND PCRF_TYPE LIKE '%POSTPAID%'
+                     ))
+                  )
+              AND (NULLIF(TRIM(pcrf.EXPIRY_DATE), '') IS NULL
+                   OR TRY_CAST(pcrf.EXPIRY_DATE AS TIMESTAMP) < CURRENT_DATE - 1)
+              AND pcrf.CUSTOMER_STATUS = '1'
+              AND pcrf.SERVICE_NAME NOT LIKE '%Th%'
+              AND pcrf.SERVICE_NAME NOT LIKE '%OnHold%'
+              AND billing.PRICE_GROUP NOT IN ('TEST PHONES',
+                                              'Pre-paid Test SIM',
+                                              'Test Individuals',
+                                              'Dummy PG')
+            GROUP BY pcrf.RUN_DATE, pcrf.MSISDN, pcrf.VALID_DATE, pcrf.EXPIRY_DATE
+        """)
+
+        count = con.execute("SELECT COUNT(*) FROM expiry_date_mismatch").fetchone()[0]
+        logger.info(f"Total processed rows: {count}")
+
+        if count == 0:
+            raise ValueError(f"expiry_date_mismatch produced 0 rows for RUN_DATE= {run_date}; check source files and filters")
+
+        logger.info(f"Exporting expiry_date_mismatch_{run_date}.csv ..")
+        con.execute(f"""COPY expiry_date_mismatch TO '/project/PLATFORM_INTEGRITY/exports/expiry_date_mismatch_{run_date}.csv' (HEADER, DELIMITER ',')""")
+
+        logger.info("Inserting into EXPIRY_DATE_MISMATCH table ..")
+        ctl_file = prepare_ctl("expiry_date_mismatch", run_date)
+        run_sqlldr("expiry_date_mismatch", run_date, ctl_file=ctl_file)
+        logger.info("Insertion done")
+
+        # count flow AFTER the file is exported (it reads exports/expiry_date_mismatch_{run_date}.csv)
+        logger.info("Running expiry_date_mismatch_count flow ..")
+        export_expiry_date_mismatch_count(run_date, con=con)
+
+        end_time = datetime.now()
+        logger.info("expiry_date_mismatch job finished")
+        logger.info(f"expiry_date_mismatch total duration: {end_time - start_time}")
+    except Exception as e:
+        logger.exception(f"expiry_date_mismatch failed for run_date= {run_date} | error= {str(e)}")
+        raise
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--run_date", required=True)
+    args = parser.parse_args()
+    export_expiry_date_mismatch(run_date=args.run_date)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+import os
+import sys
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, PROJECT_ROOT)
+
+import argparse
+from datetime import datetime, timedelta
+from config.duckdb_connection import duckdb_connection
+from utils.logger import get_logger
+from utils.export_to_oracle import prepare_ctl
+from utils.export_to_oracle import run_sqlldr
+import importlib.util
+
+# count flow, called after this flow exports its file
+# (same folder as this script; change the path if it lives elsewhere)
+COUNT_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "quota_consum_count.py")
+
+
+def _load_count_flow():
+    if not os.path.exists(COUNT_SCRIPT):
+        raise FileNotFoundError(f"Count flow not found: {COUNT_SCRIPT}")
+    spec = importlib.util.spec_from_file_location("quota_consum_count", COUNT_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_count_flow = _load_count_flow()
+export_quota_consum_count = _count_flow.export_quota_consum_count
+
+
+def export_quota_consumption_cases(run_date: str, con=None):
+
+    logger = get_logger(
+        flow="quota_consumption_cases",
+        log_dir=None,
+        run_date=run_date
     )
-    WHERE rn = 1
-    AND   was_active = 1
-    AND   NVL(PRICE_GROUP,'x') NOT IN ('TEST PHONES','Pre-paid Test SIM',
-                                       'Test Individuals','Dummy PG')
-    AND   UPPER(NVL(TMCODE_DES,'x')) NOT LIKE '%SDSL%'      -- exclude SDSL
-),
 
--- ---------------------------------------------------------------------
--- BILLING - LAYER 2: every prepaid row in the same date range.
--- If the MSISDN is PRE on any day of ITS period -> drop the whole MSISDN.
--- (PRE after the period end is ignored.)
--- ---------------------------------------------------------------------
-bscs_pre AS (
-    SELECT /*+ MATERIALIZE PARALLEL(b 32) */ DISTINCT b.MSISDN, b.RUN_DATE
-    FROM   RP7VFEPIDAT.PFM_BSCS_ADSL b
-    WHERE  b.RUN_DATE >= (SELECT min_num FROM bounds)
-    AND    b.RUN_DATE <= (SELECT max_num FROM bounds)
-    AND    b.TYPE = 'PRE'
-),
+    try:
+        if con is None:
+            con = duckdb_connection()
 
-billing_ok AS (
-    SELECT b.*
-    FROM   billing b
-    WHERE  NOT EXISTS (
-               SELECT /*+ HASH_AJ */ 1
-               FROM   bscs_pre p
-               WHERE  p.MSISDN    = b.MSISDN
-               AND    p.RUN_DATE >= b.cs_num
-               AND    p.RUN_DATE <= b.ce_num
-           )
-),
+        logger.info("###########################################################")
+        logger.info(f"###### quota_consumption_cases for run_date= {run_date} ######")
+        logger.info("###########################################################")
 
--- postpaid Main Bundles only: used for catalogue quota AND as the list of valid PCRF services
--- services containing _GC_ are removed here (\ escapes _ , otherwise _ means "any character")
-catalogue AS (
-    SELECT /*+ MATERIALIZE */
-           UPPER(TRIM(PCRF_SERVICE_NAME)) AS svc_key,
-           MAX(PCRF_QOUTA_VALUE_GB)       AS catalogue_quota_gb
-    FROM   RP7VFEPIDAT.RD_T_DSL_PRODUCT_CATALOGUE
-    WHERE  PROD_TYPE_NAME = 'Main Bundle'
-    AND    UPPER(PCRF_SERVICE_NAME) NOT LIKE '%_GC_%' 
-   -- AND    UPPER(PCRF_TYPE) = 'POSTPAID'
-    GROUP  BY UPPER(TRIM(PCRF_SERVICE_NAME))
-),
-
-subs AS (
-    SELECT /*+ MATERIALIZE */
-           b.MSISDN,
-           SUBSTR(b.MSISDN, 2) AS edr_msisdn,
-           b.BILLCYCLE,
-           b.cycle_start, b.cycle_end,
-           c.catalogue_quota_gb
-    FROM   billing_ok b
-    LEFT JOIN catalogue c ON c.svc_key = UPPER(TRIM(b.PCRF_SERVICE_NAME_EXPECTED))
-),
-
-win_rows AS (
-    SELECT /*+ PARALLEL(f 32) USE_HASH(f) */
-           s.MSISDN,
-           f.SERVICE_NAME,
-           f.RUN_DATE,
-           f.QUOTA_SUM,
-           CASE WHEN LOWER(f.SERVICE_NAME) LIKE '%double%quota%' THEN 1 ELSE 0 END AS is_double
-    FROM   subs s
-    JOIN   RP7VFEPIDAT.PFM_PCRF_CONSUM_FILTERED f
-           ON  f.MSISDN   = s.MSISDN
-           AND f.RUN_DATE >= s.cycle_start
-           AND f.RUN_DATE <  s.cycle_end + 1
-    WHERE  f.RUN_DATE >= (SELECT min_start   FROM bounds)
-    AND    f.RUN_DATE <  (SELECT max_end + 1 FROM bounds)
-    AND    LOWER(f.SERVICE_NAME) NOT LIKE '%addon%'
-    AND    LOWER(f.SERVICE_NAME) NOT LIKE '%throttling%'
-    AND    LOWER(f.SERVICE_NAME) NOT LIKE '%promo%'
-    AND    UPPER(f.SERVICE_NAME) NOT LIKE '%_GC_%'    -- also covers double quota
-
-    -- validation: keep only services found in the postpaid Main Bundle catalogue
-    -- (double quota is kept by name, since it is not a Main Bundle)
-    AND   ( LOWER(f.SERVICE_NAME) LIKE '%double%quota%'
-            OR UPPER(TRIM(f.SERVICE_NAME)) IN (SELECT svc_key FROM catalogue) )
-),
+        start_time = datetime.now()
 
 
--- last quota value of each service in the cycle (not rounded yet)
-svc_last AS (
-    SELECT MSISDN, SERVICE_NAME, is_double,
-           MIN(RUN_DATE) AS first_dt,
-           MAX(RUN_DATE) AS last_dt,
-           MAX(QUOTA_SUM) KEEP (DENSE_RANK LAST ORDER BY RUN_DATE) / 1048576 AS svc_quota_gb
-    FROM   win_rows
-    GROUP  BY MSISDN, SERVICE_NAME, is_double
-),
+        pcrf_dump = f"/project/PLATFORM_INTEGRITY/exports/pcrf_filtered_{run_date}*"
+        pcrf_consumption_dump = f"/project/PLATFORM_INTEGRITY/exports/pcrf_consum_filtered_{run_date}*"
 
--- sum first, then round to whole GB
-quota_agg AS (
-    SELECT MSISDN,
-           ROUND(SUM(CASE WHEN is_double = 0 THEN svc_quota_gb END))  AS main_quota_gb,
-           COUNT(CASE WHEN is_double = 0 THEN 1 END)                  AS main_svc_cnt,
-           ROUND(SUM(CASE WHEN is_double = 1 THEN svc_quota_gb END))  AS double_quota_gb,
-           COUNT(CASE WHEN is_double = 1 THEN 1 END)                  AS double_svc_cnt,
-           MAX(CASE WHEN is_double = 0 THEN last_dt END)              AS main_last_date,
-           MAX(CASE WHEN is_double = 1 THEN last_dt END)              AS double_last_date,
-           LISTAGG(CASE WHEN is_double = 0 THEN SERVICE_NAME END, ' > ')
-               WITHIN GROUP (ORDER BY first_dt)                       AS main_services
-    FROM   svc_last
-    GROUP  BY MSISDN
-),
+        con.execute(f"""
+            CREATE OR REPLACE TABLE pcrf_src AS
+            SELECT RUN_DATE,MSISDN,CUSTOMER_STATUS
+            FROM read_csv_auto('{pcrf_dump}', all_varchar=true, ignore_errors=True)
+        """)
 
-edr_agg AS (
-    SELECT /*+ PARALLEL(e 32) USE_HASH(e) */
-           s.MSISDN,
-           ROUND(SUM(e.QUOTA_USAGE) / 1048576) AS cons_edr_gb,
-           COUNT(*)                            AS edr_sessions
-    FROM   subs s
-    JOIN   RP7VFEPIDAT.PFM_PCRF_EDRS_STG_CONSUM e
-           ON  e.MSISDN = s.edr_msisdn
-           AND e.TIME  >= s.cycle_start
-           AND e.TIME   < s.cycle_end + 1
-    WHERE  e.TIME >= (SELECT min_start   FROM bounds)
-    AND    e.TIME <  (SELECT max_end + 1 FROM bounds)
-    AND    LOWER(e.SERVICE_NAME) NOT LIKE '%addon%'
-    AND    LOWER(e.SERVICE_NAME) NOT LIKE '%throttling%'
-    AND    LOWER(e.SERVICE_NAME) NOT LIKE '%promo%'
-    AND    LOWER(e.SERVICE_NAME) NOT LIKE '%adn%'
-    AND    LOWER(e.SERVICE_NAME) NOT LIKE '%gift%'
-    AND    UPPER(e.SERVICE_NAME) NOT LIKE '%_GC_%' 
-    GROUP  BY s.MSISDN
-),
+        con.execute(f"""
+            CREATE OR REPLACE TABLE pcrf_consumption_src AS
+            SELECT RUN_DATE,MSISDN, SERVICE_NAME , EXPECTED_ORG_QUOTA,EXPECTED_TAX_QUOTA ,QUOTA_SUM
+            FROM read_csv_auto('{pcrf_consumption_dump}', all_varchar=true, ignore_errors=True)
+        """)
 
-calc AS (
-    SELECT s.MSISDN, s.BILLCYCLE, s.cycle_start, s.cycle_end,
-           s.catalogue_quota_gb,
-           q.main_last_date, q.double_last_date,
-           q.main_services,
-           NVL(q.main_svc_cnt,0)                                 AS main_svc_cnt,
-           q.main_quota_gb,
-           NVL(q.double_quota_gb,0)                              AS double_quota_gb,
-           CASE WHEN NVL(q.double_svc_cnt,0) > 0 THEN 1 ELSE 0 END AS has_double,
-           NVL(q.main_quota_gb,0) + NVL(q.double_quota_gb,0)     AS allocated_gb,
-           NVL(e.cons_edr_gb,0)                                  AS cons_e,
-           NVL(e.edr_sessions,0)                                 AS edr_sessions
-    FROM   subs s
-    LEFT JOIN quota_agg q ON q.MSISDN = s.MSISDN    -- keeps customers with no PCRF data
-    LEFT JOIN edr_agg   e ON e.MSISDN = s.MSISDN
-)
+        con.execute(f"""
+            CREATE OR REPLACE TABLE quota_consumption_cases AS
+            WITH consum AS (
+                SELECT TRY_CAST(RUN_DATE AS DATE)            AS run_date,
+                       MSISDN                                AS msisdn,
+                       SERVICE_NAME                          AS service_name,
+                       COALESCE(TRY_CAST(QUOTA_SUM AS DOUBLE),0)         AS quota_sum,
+                       COALESCE(TRY_CAST(EXPECTED_ORG_QUOTA AS DOUBLE),0)    AS expected_org_quota,
+                       TRY_CAST(EXPECTED_TAX_QUOTA AS DOUBLE) AS expected_tax_quota
+                FROM pcrf_consumption_src
+                WHERE TRY_CAST(RUN_DATE AS DATE) = CAST(strptime('{run_date}', '%Y%m%d') AS DATE)
+            )
+            SELECT *
+            FROM (
+                SELECT DISTINCT
+                       consum.run_date,
+                       consum.msisdn,
+                       consum.service_name,
+                       ROUND(consum.quota_sum / 1024 / 1024, 1) AS quota_sum_gb,
+                       consum.expected_org_quota,
+                       consum.expected_tax_quota,
 
-SELECT MSISDN,
-       BILLCYCLE,
-       cycle_start,
-       cycle_end,
-       TO_CHAR(cycle_end,'YYYY-MM')                                   AS cycle_month,
-       TO_CHAR(cycle_end,'FMMonth YYYY','NLS_DATE_LANGUAGE=ENGLISH')  AS cycle_month_name,
+                       CASE
+                            WHEN ROUND(consum.quota_sum / 1024 / 1024, 1) = consum.expected_org_quota
+                            THEN 0
 
-       CASE WHEN main_svc_cnt > 1 THEN 'Yes' ELSE 'No' END            AS service_changed,
-       main_svc_cnt                                                   AS main_services_count,
-       main_services,
+                            WHEN ROUND(consum.quota_sum / 1024 / 1024, 1) =
+                                 (consum.expected_org_quota + consum.expected_tax_quota)
+                                 AND catalogue.pcrf_type LIKE '%PREPAID%'
+                                 AND catalogue.prod_type_name = 'Main Bundle'
+                            THEN 0
 
-       main_last_date                                                 AS main_quota_date,
-       main_quota_gb,
-       CASE WHEN has_double = 1 THEN 'Yes' ELSE 'No' END              AS double_quota,
-       double_last_date                                               AS double_quota_date,
-       double_quota_gb,
-       allocated_gb                                                   AS total_allocated_gb,
+                            WHEN ROUND(consum.quota_sum / 1024 / 1024, 1) <>
+                                 (consum.expected_org_quota + consum.expected_tax_quota)
+                                 AND catalogue.pcrf_type LIKE '%PREPAID%'
+                                 AND catalogue.prod_type_name = 'Main Bundle'
+                            THEN ROUND(consum.quota_sum / 1024 / 1024, 1)
+                                 - (consum.expected_org_quota + consum.expected_tax_quota)
 
-       catalogue_quota_gb,
-       CASE WHEN catalogue_quota_gb > 0
-            THEN TRUNC(main_quota_gb / catalogue_quota_gb) END        AS main_quota_renewals,
+                            ELSE ROUND(consum.quota_sum / 1024 / 1024, 1)
+                                 - consum.expected_org_quota
+                       END AS variance,
 
-       edr_sessions,
-       cons_e                                                         AS total_consumed_gb,
-       ROUND(cons_e / NULLIF(allocated_gb,0) * 100, 2)                AS consumption_pct,
-       allocated_gb - cons_e                                          AS variance_gb,
-       ROUND((allocated_gb - cons_e) / NULLIF(allocated_gb,0) * 100, 2) AS variance_pct,
+                       CASE
+                            WHEN catalogue.pcrf_type IS NULL THEN 'NA'
+                            ELSE catalogue.pcrf_type
+                       END AS pcrf_type,
 
-       CASE WHEN allocated_gb = 0 AND cons_e = 0 THEN 'Both not found'
-            WHEN allocated_gb = 0                THEN 'No allocated found'
-            WHEN cons_e = 0                      THEN 'No consumption found'
-            WHEN cons_e >= allocated_gb          THEN 'Finisher'
-            ELSE 'Non-Finisher' END                                   AS finisher_status,
-       CASE WHEN allocated_gb = 0 OR cons_e = 0
-              OR cons_e >= allocated_gb THEN NULL
-            WHEN cons_e / allocated_gb < 0.25 THEN 'CAT1'
-            WHEN cons_e / allocated_gb < 0.50 THEN 'CAT2'
-            WHEN cons_e / allocated_gb < 0.75 THEN 'CAT3'
-            ELSE                                   'CAT4'
-       END                                                            AS consumption_category
-FROM   calc
-ORDER  BY BILLCYCLE, MSISDN;
+                       CASE
+                            WHEN consum.expected_org_quota = 0
+                             AND consum.expected_tax_quota = 0
+                            THEN 'EXCLUDED'
+                            ELSE 'INCLUDED'
+                       END AS lookup_inclusion
 
+                FROM consum
 
+                LEFT OUTER JOIN
+                (
+                    SELECT pcrf_service_name,
+                           pcrf_type,
+                           prod_type_name
+                    FROM PC_DSL
+                ) catalogue
+                    ON consum.service_name = catalogue.pcrf_service_name
 
+                WHERE consum.msisdn IN
+                (
+                    SELECT MSISDN
+                    FROM pcrf_src
+                    WHERE CUSTOMER_STATUS = '1'
+                )
+            ) t
+            WHERE variance <> 0
+              AND service_name NOT LIKE '%Thrott%'
+              AND service_name NOT LIKE '%Double%'
+              AND service_name NOT LIKE '%Gift%'
+              AND service_name NOT LIKE '%Promo%'
+              AND quota_sum_gb NOT IN (expected_org_quota * 2,
+                                       expected_org_quota * 3,
+                                       expected_org_quota * 4,
+                                       expected_org_quota * 5)
+        """)
 
+        count = con.execute("SELECT COUNT(*) FROM quota_consumption_cases").fetchone()[0]
+        logger.info(f"Total processed rows: {count}")
 
+        if count == 0:
+            raise ValueError(f"quota_consumption_cases produced 0 rows for RUN_DATE= {run_date}; check source files and filters")
 
+        logger.info(f"Exporting quota_consumption_cases_{run_date}.csv ..")
+        con.execute(f"""COPY quota_consumption_cases TO '/project/PLATFORM_INTEGRITY/exports/quota_consumption_cases_{run_date}.csv' (HEADER, DELIMITER ',')""")
 
+        logger.info("Inserting into QUOTA_CONSUM_CASES table ..")
+        ctl_file = prepare_ctl("quota_consumption_cases", run_date)
+        run_sqlldr("quota_consumption_cases", run_date, ctl_file=ctl_file)
+        logger.info("Insertion done")
 
+        # count flow AFTER the file is exported (it reads exports/quota_consumption_cases_{run_date}.csv)
+        logger.info("Running quota_consum_count flow ..")
+        export_quota_consum_count(run_date, con=con)
 
-hi i want to adjust this quer to do the following:
-adjust  (bill cycle 9 from 20 to 19).  not to 20  do u get it? 
-
-also 
-
-Identify customer as finisher once the first rate-plan is consumed (instead of depending on all his total consumption across all his rate-plans).
-
- can we do that and how? give me suggestions and your opinion
-
-
-
+        end_time = datetime.now()
+        logger.info("quota_consumption_cases job finished")
+        logger.info(f"quota_consumption_cases total duration: {end_time - start_time}")
+    except Exception as e:
+        logger.exception(f"quota_consumption_cases failed for run_date= {run_date} | error= {str(e)}")
+        raise
 
 
- also i want two queries to export the folowing from pcrf_consum: 
- Additionally, please provide all customers (pre & Post separately on 2 sheets) who have more than 1 main bundle on the same day as shown below through November to request PCRF clean-up activity:
- 
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--run_date", required=True)
+    args = parser.parse_args()
+    export_quota_consumption_cases(run_date=args.run_date)
 
 
 
